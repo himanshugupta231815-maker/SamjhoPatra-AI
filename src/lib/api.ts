@@ -1,3 +1,5 @@
+import { upload as uploadToVercelBlob } from '@vercel/blob/client';
+
 const API_BASE = (import.meta.env?.DEV ? '' : (import.meta.env?.VITE_API_URL || '')).replace(/\/$/, '');
 
 export interface Fact { value?: string; explanation?: string; page?: number | null; quote?: string }
@@ -82,6 +84,9 @@ export const api = {
     };
   },
   upload(file: File, consent: boolean, onProgress: (percent: number) => void): Promise<DocumentRecord> {
+    if (import.meta.env?.PROD) {
+      return uploadToProductionStorage(file, consent, onProgress);
+    }
     return new Promise((resolve, reject) => {
       const formData = new FormData(); formData.append('file', file); formData.append('consent', String(consent));
       const xhr = new XMLHttpRequest(); xhr.open('POST', `${API_BASE}/api/v1/documents`); xhr.withCredentials = true;
@@ -99,6 +104,53 @@ export const api = {
     });
   },
 };
+
+async function uploadToProductionStorage(
+  file: File,
+  consent: boolean,
+  onProgress: (percent: number) => void,
+): Promise<DocumentRecord> {
+  const intentResponse = await fetch(`${API_BASE}/api/v1/documents/upload-intents`, {
+    method: 'POST', credentials: 'include',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ filename: file.name, media_type: file.type || 'application/octet-stream', file_size: file.size, consent }),
+  });
+  if (!intentResponse.ok) {
+    let message = `Upload failed (${intentResponse.status}). Please try again.`;
+    try { const body = await intentResponse.json(); if (typeof body.detail === 'string') message = body.detail; } catch { /* Keep the status message. */ }
+    throw new Error(message);
+  }
+  const intent = await intentResponse.json() as { id: string; pathname: string; media_type: string };
+  try {
+    await uploadToVercelBlob(intent.pathname, file, {
+      access: 'private',
+      contentType: intent.media_type,
+      handleUploadUrl: `${API_BASE}/api/blob-upload`,
+      clientPayload: JSON.stringify({ document_id: intent.id }),
+      multipart: file.size > 5 * 1024 * 1024,
+      onUploadProgress: ({ loaded, total }) => {
+        if (total > 0) onProgress(Math.max(1, Math.min(99, Math.round((loaded / total) * 100))));
+      },
+    });
+    const completed = await fetch(`${API_BASE}/api/v1/documents/${encodeURIComponent(intent.id)}/complete-upload`, {
+      method: 'POST', credentials: 'include',
+    });
+    if (!completed.ok) {
+      let message = `Upload verification failed (${completed.status}). Please retry.`;
+      try { const body = await completed.json(); if (typeof body.detail === 'string') message = body.detail; } catch { /* Keep the status message. */ }
+      throw new Error(message);
+    }
+    const document = await completed.json() as DocumentRecord;
+    onProgress(100);
+    return document;
+  } catch (error) {
+    try {
+      await fetch(`${API_BASE}/api/v1/documents/${encodeURIComponent(intent.id)}`, { method: 'DELETE', credentials: 'include' });
+    } catch { /* The server will retain only the private pending file if cleanup is unreachable. */ }
+    if (error instanceof Error) throw error;
+    throw new Error('Secure document upload failed. Please retry.');
+  }
+}
 
 export function formatFileSize(bytes: number) {
   return bytes < 1024 * 1024 ? `${Math.max(1, Math.round(bytes / 1024))} KB` : `${(bytes / (1024 * 1024)).toFixed(1)} MB`;

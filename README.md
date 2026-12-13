@@ -29,26 +29,27 @@ The result is an informational aid. It does not decide eligibility, verify an is
 ```mermaid
 flowchart LR
   A[User reviews data handling and consents] --> B[Browser uploads PDF or image]
-  B --> C[FastAPI validates type, size, and consent]
-  C --> D[Private file and page text storage]
-  D --> E[Gemini OCR when needed]
-  E --> F[Gemini structured analysis]
-  F --> G[Exact page quote and page number checks]
-  G --> H[Explanation, checklist, and risk review]
-  H --> I[Document-grounded chat and language controls]
-  I --> J[Delete one or all session documents]
+  B --> C[Backend validates consent and creates an upload intent]
+  C --> D[Browser uploads directly to private Blob storage]
+  D --> E[Backend verifies file and saves metadata in PostgreSQL]
+  E --> F[Gemini OCR when needed]
+  F --> G[Gemini structured analysis]
+  G --> H[Exact page quote and page number checks]
+  H --> I[Explanation, checklist, and risk review]
+  I --> J[Document-grounded chat and language controls]
+  J --> K[Delete one or all session documents]
 ```
 
 ## Technology and AI architecture
 
 - **Frontend:** React 19, TypeScript, Vite, Tailwind CSS, Motion, Three.js, and Lucide icons.
 - **Backend:** FastAPI, SQLAlchemy, Pydantic, PyMuPDF, Pillow, and the Google Gen AI Python SDK.
-- **Data:** SQLite by default; PostgreSQL is supported through SQLAlchemy and `psycopg`.
+- **Data:** SQLite and local files for development; PostgreSQL and private Vercel Blob for Vercel deployments.
 - **Browser identity:** anonymous signed session cookie; there are no accounts, names, or account-recovery flow.
 
 Gemini is called by the backend for image/scanned-page transcription, structured document analysis, English/Hindi/Marathi rewriting, chat answers, and neural speech generation. Chat may also ask Gemini to expand search terms when an English keyword search finds no page. It then searches only the selected document's stored page text and sends relevant passages plus limited prior chat context to the answer prompt. The frontend never receives the Gemini credential.
 
-Documentary narration uses the lower-latency `gemini-3.8-flash-lite-tts` model through the Gemini Interactions API, always using the Charon voice. The backend sends only the currently saved explanation or the selected saved assistant answer as the transcript; it does not resend the original file for speech generation. The spoken text and delivery instructions are sent as separate fields. Completed WAV files are cached under private storage for up to 24 hours, scoped to the signed browser session and document, and removed when that document is deleted. Playback errors are surfaced with a retry action; there is no browser-speech fallback.
+Documentary narration uses the lower-latency `gemini-3.8-flash-lite-tts` model through the Gemini Interactions API, always using the Charon voice. The backend sends only the currently saved explanation or the selected saved assistant answer as the transcript; it does not resend the original file for speech generation. The spoken text and delivery instructions are sent as separate fields. Completed WAV files are cached in the backend's private runtime cache for up to 24 hours, scoped to the signed browser session and document, and removed when that document is deleted. On Vercel, this cache uses temporary `/tmp` storage and can be lost on a cold start, so a cache miss may generate narration again. Playback errors are surfaced with a retry action; there is no browser-speech fallback.
 
 Analysis output is checked against a Pydantic schema. For facts, conditions, risk warnings, and chat citations, a cited page must exist and its normalized extracted text must contain the quotation. Invalid facts are cleared; unsupported risk warnings and citations are discarded. If no usable evidence supports a chat response, the app returns “The document doesn't say.” (or its current Hindi/Marathi equivalent) with no citation. API failures appear as processing errors and a failed document can be retried.
 
@@ -64,13 +65,13 @@ The same advice note is shown in the upload and processing-consent area, beside 
 
 ## Data handling and privacy
 
-Before each upload, the user must check the consent box. The backend rejects missing or false consent before writing the source file to private upload storage. It records a consent timestamp and policy version for each accepted upload. Older records receive no assumed consent; their owner must consent before starting analysis.
+Before each upload, the user must check the consent box. The backend rejects missing or false consent before creating an upload intent. In Vercel, the browser receives a short-lived, file-scoped upload token only after the signed browser session is authorized; the source is then sent directly to a private Blob store. The backend verifies file size, type, and content before analysis and records the consent timestamp and policy version. Older records receive no assumed consent; their owner must consent before starting analysis.
 
 The server associates documents, page text, analysis, checklist items, and chat messages with a random owner ID in a signed browser cookie. The original file and extracted text are stored by the backend and relevant page text or document content is sent to Google Gemini for the requested AI processing. The application has no application-level encryption at rest. Use trusted server storage and provider settings suitable for the documents you process.
 
 Deleting a document cascades its related database rows and removes its private source file. Delete-all is restricted to the current browser-session owner and reports the number of documents removed. If private-file cleanup fails, the API returns an error instead of reporting complete success. A browser session is not a user account: clearing its cookie loses access to that anonymous session's library.
 
-Do not put Gemini keys or session secrets in frontend variables, source code, or documentation. Keep local `.env` files out of source control. The repository does not contain a Git metadata directory in this working copy, so tracked-file history could not be audited here.
+Do not put Gemini keys or session secrets in frontend variables, source code, or documentation. Keep local `.env` files out of source control. During this review, Git tracking did not include local `.env` files, databases, or private uploads; `.gitignore` excludes these and the Vercel project-link folder.
 
 ## Local setup
 
@@ -120,11 +121,12 @@ Backend values are documented in [`backend/.env.example`](backend/.env.example).
 | `GEMINI_API_KEY` | Server-side credential used for OCR, analysis, translation, and chat. |
 | `GEMINI_MODEL` | Gemini model name; default is `gemini-3.5-flash-lite`. |
 | `GEMINI_THINKING_LEVEL` | Provider thinking level; default is `MINIMAL`. |
-| `DATABASE_URL` | SQLAlchemy database connection; defaults to local SQLite. |
+| `DATABASE_URL` | SQLAlchemy database connection; local SQLite by default, persistent PostgreSQL required on Vercel. |
 | `FRONTEND_URL` | Allowed frontend origin(s) for credentialed CORS requests. |
 | `UPLOAD_DIRECTORY` | Private source-file storage directory. Keep it outside the public web root. |
 | `MAX_UPLOAD_BYTES` | Upload size limit in bytes; default is 15 MiB. |
 | `SESSION_SECRET` | Stable signing secret for anonymous browser-session cookies. |
+| `BLOB_READ_WRITE_TOKEN` | Server-side credential injected when a Vercel Blob store is connected; required for private direct uploads and backend storage. |
 
 The root `.env.example` contains only `VITE_API_URL`, which is public configuration. Do not use a `VITE_` prefix for secrets.
 
@@ -136,6 +138,10 @@ Interactive API docs are available at `/docs`; `/health` reports service status 
 | --- | --- | --- |
 | `POST` | `/api/v1/session` | Create or resume an anonymous browser session. |
 | `POST` | `/api/v1/documents` | Upload a PDF/image; requires multipart `consent=true`. |
+| `POST` | `/api/v1/documents/upload-intents` | Validate consent and reserve a Vercel private-Blob upload. |
+| `POST` | `/api/blob-upload` | Issue a short-lived file-scoped Blob token after checking the signed session. |
+| `POST` | `/api/v1/documents/{id}/upload-token` | Authorize the Blob route for one owned upload intent. |
+| `POST` | `/api/v1/documents/{id}/complete-upload` | Verify the stored file before marking the document ready. |
 | `GET` | `/api/v1/documents` | List the current session's documents. |
 | `GET` | `/api/v1/documents/{id}` | Read document status, analysis, and checklist. |
 | `POST` | `/api/v1/documents/{id}/consent` | Record fresh consent for a legacy upload before analysis. |
@@ -169,7 +175,22 @@ Backend tests use synthetic PDFs/images and mocked Gemini calls. They cover uplo
 
 ## Deployment notes
 
-This working copy is not deployed. To deploy it, build the Vite frontend with `npm run build` and serve the `dist/` directory from a static host. Run the backend as an ASGI service, for example:
+The repository includes a Vercel Services configuration. It routes the Vite app and FastAPI backend through one origin and binds the small Node.js Blob-token function to FastAPI for session checks. The backend is reached through the service rewrites; `/api/blob-upload` is handled by the app service's Node function.
+
+The Vercel project needs persistent data services before the backend can start:
+
+1. In the Vercel project Build & Deployment settings, select the **Services** framework preset. The project must have access to Vercel Services for the two-service configuration in `vercel.json` to build.
+2. Connect a PostgreSQL provider (for example, Neon) and set its connection string as Production `DATABASE_URL`.
+3. Connect a **Private** Vercel Blob store to the project and confirm its Production `BLOB_READ_WRITE_TOKEN` is available.
+4. Set Production `SESSION_SECRET` to a stable, high-entropy random value and `GEMINI_API_KEY` to the server-side Google AI key. Never use a `VITE_` prefix for these.
+5. Leave `VITE_API_URL` empty so the browser uses the shared Vercel origin. `FRONTEND_URL` is derived from Vercel's system URL unless explicitly supplied.
+6. Redeploy after adding or changing environment variables.
+
+The backend deliberately fails fast on Vercel if PostgreSQL, `SESSION_SECRET`, or Blob credentials are missing. SQLite and the project directory are not persistent across Vercel function instances. Vercel's Python Blob SDK is included in `backend/requirements.txt`; the upload route uses the JavaScript client SDK for direct browser uploads, avoiding the serverless request-body limit.
+
+After deployment, open `/health`. A ready backend returns `status: "ok"`, `database_configured: true`, `persistent_file_storage: true`, and `ai_configured: true`. Then upload the synthetic PDF, analyze it, ask a question, change language, test narration, and delete the sample. Review provider plans and quotas before creating storage resources.
+
+For a separate ASGI host, the backend can still be run directly:
 
 ```sh
 cd backend
@@ -177,4 +198,4 @@ python -m pip install -r requirements.txt
 uvicorn app.main:app --host 0.0.0.0 --port "$PORT"
 ```
 
-Configure a persistent production database, private persistent file storage, a strong stable `SESSION_SECRET`, `GEMINI_API_KEY`, and the exact deployed frontend in `FRONTEND_URL`. Set `VITE_API_URL` to the deployed API origin at frontend build time. Use HTTPS. If frontend and API are on different sites, verify that the deployment and target browsers permit the required secure cross-site session cookie; serving both beneath one site origin avoids depending on third-party cookies. Back up database and file storage together and test document deletion and session isolation before opening the service to users.
+For that separate-host setup, configure persistent PostgreSQL and private file storage, a strong stable `SESSION_SECRET`, `GEMINI_API_KEY`, the exact frontend origin in `FRONTEND_URL`, and `VITE_API_URL` at frontend build time. Use HTTPS and verify secure session-cookie behavior across origins. Back up the database and files together and test deletion and session isolation before opening the service to users.

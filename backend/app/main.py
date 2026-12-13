@@ -12,9 +12,10 @@ from .config import get_settings
 from .database import Base, engine, get_db
 from .migrations import migrate_database
 from .models import ChatMessage, ChecklistItem, Document
-from .schemas import ChatReply, ChatRequest, ChecklistItemOut, ChecklistUpdate, ConsentRequest, DocumentOut, LanguageRequest, NarrationRequest, PreferencesRequest
+from .schemas import ChatReply, ChatRequest, ChecklistItemOut, ChecklistUpdate, ConsentRequest, DocumentOut, LanguageRequest, NarrationRequest, PreferencesRequest, UploadIntentRequest, UploadTokenRequest
 from .narration import NarrationError, delete_document_cache, generate_narration
 from .services import analyze_document, answer_question, translate_analysis
+from .storage import StorageError, delete_blob, inspect_document, read_document, save_document, stage_blob_for_deletion
 
 Base.metadata.create_all(bind=engine)
 migrate_database(engine)
@@ -81,16 +82,9 @@ def document_out(document: Document) -> DocumentOut:
 
 
 def _validate_file(filename: str, data: bytes, claimed_type: str) -> tuple[str, str]:
-    suffix = Path(filename).suffix.lower()
-    media_type = ALLOWED_TYPES.get(suffix)
-    if not media_type:
-        raise HTTPException(status_code=415, detail="Choose a PDF, JPG, JPEG, PNG, or WEBP document.")
-    if claimed_type and claimed_type not in {media_type, "application/octet-stream"}:
-        raise HTTPException(status_code=415, detail="The selected file type does not match its extension.")
+    safe_name, media_type = _validate_upload_metadata(filename, len(data), claimed_type)
     if not data:
         raise HTTPException(status_code=400, detail="The selected file is empty.")
-    if len(data) > settings.max_upload_bytes:
-        raise HTTPException(status_code=413, detail="Files must be 15 MB or smaller.")
     if media_type == "application/pdf":
         if not data.startswith(b"%PDF-"):
             raise HTTPException(status_code=415, detail="This file is not a valid PDF.")
@@ -110,13 +104,38 @@ def _validate_file(filename: str, data: bytes, claimed_type: str) -> tuple[str, 
         }
         if not signatures[media_type]:
             raise HTTPException(status_code=415, detail="The image content does not match its file type.")
+    return safe_name, media_type
+
+
+def _validate_upload_metadata(filename: str, size: int, claimed_type: str) -> tuple[str, str]:
     safe_name = Path(filename.replace("\\", "/")).name[:255]
+    suffix = Path(safe_name).suffix.lower()
+    media_type = ALLOWED_TYPES.get(suffix)
+    if not media_type:
+        raise HTTPException(status_code=415, detail="Choose a PDF, JPG, JPEG, PNG, or WEBP document.")
+    if claimed_type and claimed_type not in {media_type, "application/octet-stream"}:
+        raise HTTPException(status_code=415, detail="The selected file type does not match its extension.")
+    if size <= 0:
+        raise HTTPException(status_code=400, detail="The selected file is empty.")
+    if size > settings.max_upload_bytes:
+        raise HTTPException(status_code=413, detail="Files must be 15 MB or smaller.")
     return safe_name, media_type
 
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "ai_configured": bool(settings.gemini_api_key.strip())}
+    try:
+        with engine.connect() as connection:
+            connection.exec_driver_sql("SELECT 1")
+        database_ok = True
+    except Exception:
+        database_ok = False
+    return {
+        "status": "ok" if database_ok else "error",
+        "ai_configured": bool(settings.gemini_api_key.strip()),
+        "database_configured": database_ok,
+        "persistent_file_storage": settings.uses_vercel_blob if settings.is_vercel_runtime else True,
+    }
 
 
 @app.post("/api/v1/session", status_code=204)
@@ -133,13 +152,17 @@ async def upload_document(
     owner_id: str = Depends(current_owner),
     db: Session = Depends(get_db),
 ):
+    if settings.uses_vercel_blob:
+        raise HTTPException(status_code=400, detail="Use the secure direct-upload flow for this deployment.")
     if consent is not True:
         raise HTTPException(status_code=400, detail="Consent is required before uploading a document.")
     data = await file.read(settings.max_upload_bytes + 1)
     filename, media_type = _validate_file(file.filename or "document", data, file.content_type or "")
     storage_key = f"{uuid4().hex}{Path(filename).suffix.lower()}"
-    target = settings.upload_directory / storage_key
-    target.write_bytes(data)
+    try:
+        save_document(settings.upload_directory, storage_key, data, media_type)
+    except StorageError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
     document = Document(
         owner_id=owner_id,
         filename=filename,
@@ -156,9 +179,72 @@ async def upload_document(
         db.refresh(document)
     except Exception:
         db.rollback()
-        target.unlink(missing_ok=True)
+        (settings.upload_directory / storage_key).unlink(missing_ok=True)
         raise HTTPException(status_code=500, detail="The document could not be saved.")
     return document_out(document)
+
+
+@app.post("/api/v1/documents/upload-intents", status_code=201)
+def create_upload_intent(body: UploadIntentRequest, owner_id: str = Depends(current_owner), db: Session = Depends(get_db)):
+    if not settings.uses_vercel_blob:
+        raise HTTPException(status_code=404, detail="Direct upload is available only in the production storage environment.")
+    if body.consent is not True:
+        raise HTTPException(status_code=400, detail="Consent is required before uploading a document.")
+    filename, media_type = _validate_upload_metadata(body.filename, body.file_size, body.media_type)
+    document_id = str(uuid4())
+    storage_key = f"documents/{document_id}{Path(filename).suffix.lower()}"
+    document = Document(
+        id=document_id,
+        owner_id=owner_id,
+        filename=filename,
+        media_type=media_type,
+        file_size=body.file_size,
+        storage_key=storage_key,
+        status="uploading",
+        consented_at=datetime.now(timezone.utc),
+        consent_policy_version=CONSENT_POLICY_VERSION,
+    )
+    db.add(document)
+    try:
+        db.commit()
+    except Exception as error:
+        db.rollback()
+        raise HTTPException(status_code=503, detail="The upload could not be prepared. Please retry.") from error
+    return {"id": document.id, "pathname": storage_key, "filename": filename, "media_type": media_type, "file_size": body.file_size}
+
+
+@app.post("/api/v1/documents/{document_id}/upload-token")
+def authorize_direct_upload(document_id: str, body: UploadTokenRequest, owner_id: str = Depends(current_owner), db: Session = Depends(get_db)):
+    if not settings.uses_vercel_blob:
+        raise HTTPException(status_code=404, detail="Direct upload is available only in the production storage environment.")
+    document = get_owned_document(db, document_id, owner_id)
+    if document.status != "uploading" or not document.consented_at:
+        raise HTTPException(status_code=409, detail="This upload is no longer available.")
+    if body.pathname != document.storage_key:
+        raise HTTPException(status_code=403, detail="The upload path does not match this document.")
+    return {"media_type": document.media_type, "file_size": document.file_size}
+
+
+@app.post("/api/v1/documents/{document_id}/complete-upload", response_model=DocumentOut)
+def complete_direct_upload(document_id: str, owner_id: str = Depends(current_owner), db: Session = Depends(get_db)):
+    if not settings.uses_vercel_blob:
+        raise HTTPException(status_code=404, detail="Direct upload is available only in the production storage environment.")
+    document = get_owned_document(db, document_id, owner_id)
+    if document.status != "uploading" or not document.consented_at:
+        raise HTTPException(status_code=409, detail="This upload is no longer available.")
+    try:
+        size, media_type = inspect_document(document.storage_key)
+        if size != document.file_size or media_type not in {document.media_type, "application/octet-stream"}:
+            raise HTTPException(status_code=415, detail="The uploaded file does not match the selected document type or size.")
+        data = read_document(settings.upload_directory, document.storage_key)
+        _validate_file(document.filename, data, media_type or document.media_type)
+    except StorageError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    except HTTPException:
+        raise
+    document.status = "uploaded"
+    db.commit()
+    return document_out(get_owned_document(db, document_id, owner_id))
 
 
 @app.get("/api/v1/documents", response_model=list[DocumentOut])
@@ -366,6 +452,54 @@ def _delete_documents_safely(db: Session, documents: list[Document]) -> None:
     if not documents:
         return
     root = settings.upload_directory.resolve()
+    if settings.uses_vercel_blob:
+        staged_blobs: list[tuple[str, str]] = []
+        try:
+            for document in documents:
+                if not document.storage_key.startswith("documents/"):
+                    raise RuntimeError("A stored document path is invalid; deletion stopped safely.")
+                quarantine_key = f"documents/.deleting-{uuid4().hex}{Path(document.filename).suffix.lower()}"
+                stage_blob_for_deletion(document.storage_key, quarantine_key)
+                staged_blobs.append((document.storage_key, quarantine_key))
+        except Exception as error:
+            for _, quarantine_key in reversed(staged_blobs):
+                try:
+                    delete_blob(quarantine_key)
+                except StorageError:
+                    pass
+            raise HTTPException(status_code=500, detail="Private files could not be staged safely; no documents were deleted.") from error
+        try:
+            for document in documents:
+                db.delete(document)
+            db.commit()
+        except Exception as error:
+            db.rollback()
+            cleanup_error = False
+            for _, quarantine_key in reversed(staged_blobs):
+                try:
+                    delete_blob(quarantine_key)
+                except StorageError:
+                    cleanup_error = True
+            message = "Document records could not be deleted; the operation was rolled back."
+            if cleanup_error:
+                message += " A private quarantine copy may need cleanup."
+            raise HTTPException(status_code=500, detail=message) from error
+        cleanup_failures = []
+        for original_key, quarantine_key in staged_blobs:
+            for key in (original_key, quarantine_key):
+                try:
+                    delete_blob(key)
+                except StorageError:
+                    cleanup_failures.append("private document file")
+        for document in documents:
+            try:
+                delete_document_cache(root, document.owner_id, document.id)
+            except (OSError, RuntimeError):
+                cleanup_failures.append("narration cache")
+        if cleanup_failures:
+            raise HTTPException(status_code=500, detail="Document records were removed, but private-file or narration-cache cleanup did not finish. The operation is not reported as complete.")
+        return
+
     staged: list[tuple[Path, Path]] = []
     try:
         for document in documents:

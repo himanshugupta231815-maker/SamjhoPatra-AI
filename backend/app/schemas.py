@@ -122,3 +122,14 @@ class NarrationRequest(BaseModel):
 
 class ConsentRequest(BaseModel):
     consent: bool
+
+
+class UploadIntentRequest(BaseModel):
+    filename: str = Field(min_length=1, max_length=255)
+    media_type: str = Field(default="application/octet-stream", max_length=80)
+    file_size: int = Field(gt=0)
+    consent: bool
+
+
+class UploadTokenRequest(BaseModel):
+    pathname: str = Field(min_length=1, max_length=950)

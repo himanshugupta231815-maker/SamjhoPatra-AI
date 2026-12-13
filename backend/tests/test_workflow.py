@@ -640,3 +640,63 @@ def test_deleting_document_removes_its_cached_narration(app_client, monkeypatch)
     deleted = client.delete(f"/api/v1/documents/{document['id']}")
     assert deleted.status_code == 204
     assert not list((upload_directory / ".narration-cache").rglob("*.wav"))
+
+
+def test_direct_blob_upload_requires_consent_and_verifies_the_owned_file(app_client, monkeypatch):
+    client, _, _ = app_client
+    monkeypatch.setattr(main.settings, "storage_backend", "vercel_blob")
+    pdf_bytes = create_pdf()
+
+    rejected = client.post("/api/v1/documents/upload-intents", json={
+        "filename": "synthetic-notice.pdf", "media_type": "application/pdf", "file_size": len(pdf_bytes), "consent": False,
+    })
+    assert rejected.status_code == 400
+    assert client.get("/api/v1/documents").json() == []
+
+    created = client.post("/api/v1/documents/upload-intents", json={
+        "filename": "synthetic-notice.pdf", "media_type": "application/pdf", "file_size": len(pdf_bytes), "consent": True,
+    })
+    assert created.status_code == 201
+    intent = created.json()
+    assert intent["pathname"] == f"documents/{intent['id']}.pdf"
+
+    wrong_path = client.post(f"/api/v1/documents/{intent['id']}/upload-token", json={"pathname": "documents/another.pdf"})
+    assert wrong_path.status_code == 403
+    authorized = client.post(f"/api/v1/documents/{intent['id']}/upload-token", json={"pathname": intent["pathname"]})
+    assert authorized.status_code == 200
+    assert authorized.json() == {"media_type": "application/pdf", "file_size": len(pdf_bytes)}
+
+    monkeypatch.setattr(main, "inspect_document", lambda storage_key: (len(pdf_bytes), "application/pdf"))
+    monkeypatch.setattr(main, "read_document", lambda root, storage_key: pdf_bytes)
+    completed = client.post(f"/api/v1/documents/{intent['id']}/complete-upload")
+    assert completed.status_code == 200, completed.text
+    assert completed.json()["status"] == "uploaded"
+
+
+def test_direct_blob_delete_all_stages_only_the_current_session_files(app_client, monkeypatch):
+    client, _, _ = app_client
+    monkeypatch.setattr(main.settings, "storage_backend", "vercel_blob")
+    pdf_size = len(create_pdf())
+    first = client.post("/api/v1/documents/upload-intents", json={
+        "filename": "first.pdf", "media_type": "application/pdf", "file_size": pdf_size, "consent": True,
+    }).json()
+
+    staged = []
+    removed = []
+    monkeypatch.setattr(main, "stage_blob_for_deletion", lambda source, target: staged.append((source, target)))
+    monkeypatch.setattr(main, "delete_blob", lambda key: removed.append(key))
+
+    with TestClient(main.app) as other:
+        other.post("/api/v1/session")
+        second = other.post("/api/v1/documents/upload-intents", json={
+            "filename": "second.pdf", "media_type": "application/pdf", "file_size": pdf_size, "consent": True,
+        }).json()
+
+        response = client.delete("/api/v1/documents")
+        assert response.status_code == 200
+        assert response.json() == {"deleted_count": 1}
+        assert staged[0][0] == first["pathname"]
+        assert second["pathname"] not in [source for source, _ in staged]
+        assert first["pathname"] in removed
+        remaining = other.get("/api/v1/documents").json()
+        assert [item["filename"] for item in remaining] == ["second.pdf"]

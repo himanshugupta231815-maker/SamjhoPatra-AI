@@ -1,5 +1,6 @@
 import copy
 import hashlib
+import io
 import json
 import re
 import time
@@ -19,6 +20,7 @@ from sqlalchemy.orm import Session
 from .config import get_settings
 from .models import ChecklistItem, Document, DocumentPage
 from .schemas import AnalysisResult, AnalysisTranslation, ChatOutput
+from .storage import read_document
 
 LANGUAGE_NAMES = {"en": "English", "hi": "Hindi", "mr": "Marathi"}
 TRANSLATION_CACHE_TTL_SECONDS = 30 * 60
@@ -33,12 +35,14 @@ def _client() -> genai.Client:
     return genai.Client(api_key=key)
 
 
-def extract_pages(path: Path, media_type: str) -> list[tuple[int, str]]:
+def extract_pages(source: Path | bytes, media_type: str) -> list[tuple[int, str]]:
     """Extract page-aware text. Gemini vision OCR is used for image and scanned pages."""
     model = get_settings().gemini_model
     pages: list[tuple[int, str]] = []
+    document_bytes = source if isinstance(source, bytes) else None
     if media_type == "application/pdf":
-        with fitz.open(path) as pdf:
+        pdf_source = {"stream": document_bytes, "filetype": "pdf"} if document_bytes is not None else {"filename": source}
+        with fitz.open(**pdf_source) as pdf:
             if pdf.page_count > 60:
                 raise ValueError("This document has more than 60 pages. Split it into smaller files and try again.")
             ocr_jobs: list[tuple[int, bytes]] = []
@@ -56,8 +60,9 @@ def extract_pages(path: Path, media_type: str) -> list[tuple[int, str]]:
                 for (page_number, _), text in zip(ocr_jobs, executor.map(_vision_extract_job, jobs)):
                     pages[page_number - 1] = (page_number, text)
     elif media_type.startswith("image/"):
-        image_bytes = path.read_bytes()
-        with Image.open(path) as image:
+        image_bytes = document_bytes if document_bytes is not None else source.read_bytes()
+        image_source = io.BytesIO(image_bytes)
+        with Image.open(image_source) as image:
             if image.width < 120 or image.height < 120 or image.width * image.height > 36_000_000:
                 raise ValueError("The image dimensions are not supported. Use a clear image under 36 megapixels.")
             image.verify()
@@ -180,7 +185,8 @@ def _filter_evidence(value: Any, page_text: dict[int, str]) -> Any:
 
 def analyze_document(db: Session, document: Document) -> dict:
     if not document.pages:
-        extracted = extract_pages(get_settings().upload_directory / document.storage_key, document.media_type)
+        document_bytes = read_document(get_settings().upload_directory, document.storage_key)
+        extracted = extract_pages(document_bytes, document.media_type)
         document.pages = [DocumentPage(page_number=number, text=text) for number, text in extracted]
         db.flush()
     def prompt_for(context: str) -> str:
