@@ -1,0 +1,8 @@
+{
+  "name": "SamjhoPatra AI",
+  "description": "Upload an official document and get a clear, page-referenced explanation in your language.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
