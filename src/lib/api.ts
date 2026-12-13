@@ -1,4 +1,4 @@
-const API_BASE = (import.meta.env?.DEV ? '' : (import.meta.env?.VITE_API_URL || 'http://localhost:8000')).replace(/\/$/, '');
+const API_BASE = (import.meta.env?.DEV ? '' : (import.meta.env?.VITE_API_URL || '')).replace(/\/$/, '');
 
 export interface Fact { value?: string; explanation?: string; page?: number | null; quote?: string }
 export interface Condition extends Fact { title?: string; importance?: 'low' | 'medium' | 'high' | string }
