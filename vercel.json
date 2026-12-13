@@ -4,6 +4,11 @@
     "app": {
       "root": ".",
       "framework": "vite",
+      "functions": {
+        "api/blob-upload.ts": {
+          "maxDuration": 60
+        }
+      },
       "bindings": [
         {
           "type": "service",
