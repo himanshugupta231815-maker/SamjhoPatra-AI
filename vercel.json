@@ -3,12 +3,12 @@
   "services": {
     "app": {
       "root": ".",
-      "framework": "vite",
-      "functions": {
-        "api/blob-upload.ts": {
-          "maxDuration": 60
-        }
-      },
+      "framework": "vite"
+    },
+    "blob-upload": {
+      "root": "api",
+      "framework": "express",
+      "entrypoint": "server.js",
       "bindings": [
         {
           "type": "service",
@@ -27,7 +27,7 @@
   "rewrites": [
     {
       "source": "/api/blob-upload",
-      "destination": { "service": "app" }
+      "destination": { "service": "blob-upload" }
     },
     {
       "source": "/health",
